@@ -132,6 +132,15 @@ type overriddenTool struct {
 func (o *overriddenTool) Description() string         { return o.desc }
 func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
 
+// AcceptsRawInput forwards the wrapped tool's RawInput opt-out; without it the
+// harness would schema-check a tool that parses (and repairs) its own input.
+func (o *overriddenTool) AcceptsRawInput() bool { return acceptsRawInput(o.CoreTool) }
+
+func acceptsRawInput(t actool.CoreTool) bool {
+	r, ok := t.(interface{ AcceptsRawInput() bool })
+	return ok && r.AcceptsRawInput()
+}
+
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
 }

@@ -400,6 +400,49 @@ func writeTool(name, desc string, schema map[string]any, run func(context.Contex
 	})
 }
 
+// rawWriteTool is writeTool with RawInput: the harness skips its schema check and
+// the handler parses the input itself, so a malformed batch call gets a usable
+// correction instead of a bare "expected array" the model keeps repeating.
+func rawWriteTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name: name, Description: desc, Schema: schema, RawInput: true,
+		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			return run(ctx, in)
+		},
+	})
+}
+
+// decodeBatchInput reads a batch tool's input: the array under field (also when the
+// model sent it as a JSON-encoded string) or, when that is absent/empty, the single
+// item at the top level. batch reports which mode applied.
+func decodeBatchInput[T any](in json.RawMessage, field string) (items []T, batch bool, err error) {
+	if len(in) == 0 {
+		in = json.RawMessage("{}")
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(in, &m); err != nil {
+		return nil, false, fmt.Errorf("입력이 올바른 JSON 객체가 아닙니다")
+	}
+	if raw, ok := m[field]; ok && string(raw) != "null" {
+		var arr []T
+		if json.Unmarshal(raw, &arr) != nil {
+			var s string
+			if json.Unmarshal(raw, &s) != nil || json.Unmarshal([]byte(s), &arr) != nil {
+				return nil, false, fmt.Errorf("%s 값을 배열로 읽을 수 없습니다(문자열로 보냈거나 중간에 잘림)", field)
+			}
+		}
+		if len(arr) > 0 {
+			return arr, true, nil
+		}
+	}
+	var one T
+	if err := json.Unmarshal(in, &one); err != nil {
+		return nil, false, fmt.Errorf("입력을 읽을 수 없습니다: %v", err)
+	}
+	return []T{one}, false, nil
+}
+
 // readExpTool / writeExpTool build a domain tool whose handler dereferences the
 // task-bound ExplorationStore. Two ToolSets carry a nil store: the catalog's
 // seed-only shell (never called) and the server-level one behind buildDomainReg,
@@ -1631,12 +1674,16 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 // setGoals 给【本任务】新增探索目标(goal 节点)。既是目标拆解器的提交工具,也是主
 // agent 运行时补目标的工具——同一个受管工具,可在 web 端改描述/schema、按 agent 绑定。
 func (t *ToolSet) setGoals() actool.CoreTool {
-	return writeTool("set_goals",
+	return rawWriteTool("set_goals",
 		"【이 작업】에 탐색 목표(goal)를 추가합니다. 목표=최종적으로 제출/검증 가능한 결과이며, 공격 단계나 정찰 동작이 아닙니다.\n"+
 			"★일괄 우선: 여러 목표는 goals 배열에 담아 한 번에 제출하세요. 반환되는 ids는 배열과 길이·순서가 같습니다(실패 항목은 id=0, 상세는 errors). 하나만 넣을 때는 goals를 생략하고 최상위 text에 바로 쓰세요.\n"+
 			"vulnclass 선택: 해당 취약점 유형(예: SQLi/IDOR). 업무 로직 목표는 비워 두세요. 목표 달성 여부는 시스템이 판정해 met로 표시하며, 이 도구는 추가만 담당합니다.",
 		obj(map[string]any{
-			"goals":     map[string]any{"type": "array", "description": "【이것을 우선 사용】 추가할 목표 배열이며 순서대로 처리합니다. 각 요소: text(필수, 독립적으로 검증 가능한 최종 목표 하나) + vulnclass(선택). 반환되는 ids는 이 배열과 길이·순서가 같습니다.", "items": map[string]any{"type": "object"}},
+			"goals": map[string]any{"type": "array", "description": "【이것을 우선 사용】 추가할 목표 배열이며 순서대로 처리합니다. 각 요소: text(필수, 독립적으로 검증 가능한 최종 목표 하나) + vulnclass(선택). 반환되는 ids는 이 배열과 길이·순서가 같습니다.",
+				"items": obj(map[string]any{
+					"text":      str("독립적으로 검증 가능한 최종 목표 하나"),
+					"vulnclass": str("해당 취약점 유형(선택), 예: SQLi/IDOR"),
+				}, "text")},
 			"text":      str("[단건] 독립적으로 검증 가능한 최종 목표 하나"),
 			"vulnclass": str("[단건] 해당 취약점 유형(명확한 경우), 예: SQLi/IDOR. 업무 로직 목표는 비워 둘 수 있음"),
 		}),
@@ -1644,15 +1691,9 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 			if t.ts == nil {
 				return actool.Errorf("set_goals를 사용할 수 없습니다: ExplorationStore가 초기화되지 않았습니다"), nil
 			}
-			var a struct {
-				Goals    []goalItem `json:"goals"`
-				goalItem            // 单条模式:顶层 text/vulnclass
-			}
-			_ = json.Unmarshal(in, &a)
-			batch := len(a.Goals) > 0
-			items := a.Goals
-			if !batch {
-				items = []goalItem{a.goalItem}
+			items, batch, err := decodeBatchInput[goalItem](in, "goals")
+			if err != nil {
+				return actool.Errorf(err.Error() + `. goals는 문자열이 아닌 JSON 배열로 보내세요: {"goals":[{"text":"목표1"},{"text":"목표2"}]}. 계속 실패하면 목표마다 set_goals를 한 번씩 호출하고 최상위 text에 목표 하나만 넣으세요`), nil
 			}
 
 			ids := make([]int64, len(items))
@@ -1724,29 +1765,27 @@ func (t *ToolSet) addOneConstraint(it constraintItem) (int64, error) {
 // 拆解器 round-0 抽约束的提交工具,也是主 agent 运行时补约束的工具——同一受管工具,可在 web
 // 端改描述/schema、按 agent 绑定。约束会被注入 planner/worker 的系统提示以约束探索边界。
 func (t *ToolSet) setConstraints() actool.CoreTool {
-	return writeTool("set_constraints",
+	return rawWriteTool("set_constraints",
 		"【이 작업】에 작업 제약을 추가해 탐색 경계를 정합니다: type=allow(허용하는 작업) 또는 deny(금지하는 작업).\n"+
 			"제약=『무엇을 해도 되고/하면 안 되는지』에 대한 규정입니다(예: 『현재 포트만 테스트하고 다른 포트는 스캔하지 않음』『운영 DB에 쓰기 작업 금지』『수동 정찰만 허용』). 목표도 아니고 공격 단계도 아닙니다.\n"+
 			"★일괄 우선: 여러 개는 constraints 배열에 담아 한 번에 제출하세요. 반환되는 ids는 배열과 길이·순서가 같습니다(실패 항목은 id=0, 상세는 errors). 하나만 넣을 때는 constraints를 생략하고 최상위 text/type에 바로 쓰세요.\n"+
 			"작업 목표/설명에 【명시적으로 적힌】 제약만 등록하고 지어내지 마세요. 유형이 애매하면 deny(더 보수적)를 쓰세요.",
 		obj(map[string]any{
-			"constraints": map[string]any{"type": "array", "description": "【이것을 우선 사용】 추가할 제약 배열이며 순서대로 처리합니다. 각 요소: text(필수, 제약 하나) + type(allow|deny). 반환되는 ids는 이 배열과 길이·순서가 같습니다.", "items": map[string]any{"type": "object"}},
-			"text":        str("[단건] 작업 제약 하나의 내용"),
-			"type":        str("[단건] allow(허용) 또는 deny(금지). 생략하면 deny로 처리"),
+			"constraints": map[string]any{"type": "array", "description": "【이것을 우선 사용】 추가할 제약 배열이며 순서대로 처리합니다. 각 요소: text(필수, 제약 하나) + type(allow|deny). 반환되는 ids는 이 배열과 길이·순서가 같습니다.",
+				"items": obj(map[string]any{
+					"text": str("작업 제약 하나의 내용"),
+					"type": map[string]any{"type": "string", "enum": []string{"allow", "deny"}, "description": "allow(허용) 또는 deny(금지). 생략하면 deny"},
+				}, "text")},
+			"text": str("[단건] 작업 제약 하나의 내용"),
+			"type": str("[단건] allow(허용) 또는 deny(금지). 생략하면 deny로 처리"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {
 				return actool.Errorf("set_constraints를 사용할 수 없습니다: ExplorationStore가 초기화되지 않았습니다"), nil
 			}
-			var a struct {
-				Constraints    []constraintItem `json:"constraints"`
-				constraintItem                  // 单条模式:顶层 text/type
-			}
-			_ = json.Unmarshal(in, &a)
-			batch := len(a.Constraints) > 0
-			items := a.Constraints
-			if !batch {
-				items = []constraintItem{a.constraintItem}
+			items, batch, err := decodeBatchInput[constraintItem](in, "constraints")
+			if err != nil {
+				return actool.Errorf(err.Error() + `. constraints는 문자열이 아닌 JSON 배열로 보내세요: {"constraints":[{"text":"제약1","type":"deny"}]}. 계속 실패하면 제약마다 set_constraints를 한 번씩 호출하고 최상위 text/type에 하나만 넣으세요`), nil
 			}
 			ids := make([]int64, len(items))
 			errs := map[string]string{}

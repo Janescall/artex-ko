@@ -487,6 +487,7 @@ func (s *Server) seedOrchestrationTools() {
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, autoAgents)
 	}
 	s.refreshBuiltinToolSchemas()
+	s.refreshBatchToolItemSchemas()
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
 	s.seedPlannerListAssetsBinding()
@@ -545,6 +546,30 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[tools] orchestration/platform 도구 스키마를 코드 기본값으로 새로고침(1회성)")
+}
+
+// refreshBatchToolItemSchemas pushes the item schemas added to set_goals /
+// set_constraints (text 등 필드 정의) into already-seeded rows ONCE. With items
+// declared only as {"type":"object"} a model can send the array as a JSON-encoded
+// string. Own flag so the other tools refreshBuiltinToolSchemas covers are not
+// reset again. Preserves each tool's agent binding + enabled flag.
+func (s *Server) refreshBatchToolItemSchemas() {
+	const flag = "tool_schema_refresh_goal_constraint_items_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if sd.Key != "set_goals" && sd.Key != "set_constraints" {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
+			log.Printf("[tools] refresh %s schema failed: %v", sd.Key, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[tools] set_goals·set_constraints 배열 항목 스키마를 코드 기본값으로 갱신(1회성)")
 }
 
 // unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by
