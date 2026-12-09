@@ -267,7 +267,22 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
+	if err := d.localizeBuiltinRules(); err != nil {
+		return fmt.Errorf("localize builtin rules: %w", err)
+	}
 	return nil
+}
+
+// assetInterceptRulesV1 is the built-in asset blocklist seed.
+var assetInterceptRulesV1 = []struct {
+	kind    string
+	pattern string
+	note    string
+}{
+	{"fuzzy_domain", ".gov", "[내장] 정부 사이트 (.gov)"},
+	{"fuzzy_domain", ".gov.cn", "[내장] 정부 사이트 (.gov.cn)"},
+	{"fuzzy_domain", ".edu", "[내장] 교육 사이트 (.edu)"},
+	{"fuzzy_domain", ".edu.cn", "[내장] 교육 사이트 (.edu.cn)"},
 }
 
 // seedDefaultAssetInterceptRules inserts the built-in asset blocklist (fuzzy
@@ -278,17 +293,7 @@ func (d *DB) seedDefaultAssetInterceptRules() error {
 	if v, _, _ := d.GetSetting("asset_intercept_default_rules_v1"); v == "done" {
 		return nil
 	}
-	rules := []struct {
-		kind    string
-		pattern string
-		note    string
-	}{
-		{"fuzzy_domain", ".gov", "[내장] 정부 사이트 (.gov)"},
-		{"fuzzy_domain", ".gov.cn", "[내장] 정부 사이트 (.gov.cn)"},
-		{"fuzzy_domain", ".edu", "[내장] 교육 사이트 (.edu)"},
-		{"fuzzy_domain", ".edu.cn", "[내장] 교육 사이트 (.edu.cn)"},
-	}
-	for _, r := range rules {
+	for _, r := range assetInterceptRulesV1 {
 		if _, err := d.Exec(`
 INSERT INTO asset_intercept_rules(enabled, kind, pattern, note, builtin)
 VALUES (true, $1, $2, $3, true)
@@ -329,6 +334,180 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 	return nil
 }
 
+// interceptRulesV1 is the v1 built-in command-intercept rule set (also used by
+// localizeBuiltinRules to find these rows by pattern).
+type interceptRuleV1Seed struct {
+	name     string
+	target   string // tool_name | tool_input
+	typ      string // string | regex
+	pattern  string
+	action   string
+	message  string
+	priority int
+}
+var interceptRulesV1 = []interceptRuleV1Seed{
+	// ── 系统破坏性命令 (priority 100) ──────────────────────────────────
+	{
+		name:     "[내장] 재귀 강제 삭제 rm -rf",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`,
+		action:   "deny",
+		message:  "재귀 강제 삭제(rm -rf / rm --recursive)는 금지됩니다. 시스템이나 대상 환경을 영구히 손상시킬 수 있습니다",
+		priority: 100,
+	},
+	{
+		name:     "[내장] 시스템 핵심 디렉터리 삭제",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`,
+		action:   "deny",
+		message:  "시스템 핵심 경로 삭제는 금지됩니다",
+		priority: 100,
+	},
+	{
+		name:     "[내장] 디스크 포맷 mkfs",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `\bmkfs\b`,
+		action:   "deny",
+		message:  "디스크 포맷(mkfs)은 금지됩니다",
+		priority: 100,
+	},
+	{
+		name:     "[내장] 디스크 장치 덮어쓰기 dd",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `\bdd\b[^|\n]{0,100}\bof=\s*/dev/[a-zA-Z]`,
+		action:   "deny",
+		message:  "dd 로 디스크 장치를 덮어쓰는 것은 금지됩니다",
+		priority: 100,
+	},
+	{
+		name:     "[내장] Fork 폭탄",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `:\(\)\s*\{[^}]*:\|:`,
+		action:   "deny",
+		message:  "Fork 폭탄 실행은 금지됩니다",
+		priority: 100,
+	},
+	{
+		name:     "[내장] 종료 / 재부팅",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `\b(?:shutdown|reboot|halt|poweroff|init\s+[06])\b`,
+		action:   "deny",
+		message:  "종료 또는 재부팅 명령 실행은 금지됩니다",
+		priority: 100,
+	},
+	{
+		name:     "[내장] 모든 프로세스 종료",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`,
+		action:   "deny",
+		message:  "kill -9 -1 또는 killall -9(모든 프로세스 종료)는 금지됩니다",
+		priority: 100,
+	},
+	{
+		name:     "[내장] 디스크 완전 삭제 shred / wipe",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `\b(?:shred|wipe)\b[^|\n]{0,80}/dev/[a-zA-Z]`,
+		action:   "deny",
+		message:  "디스크 장치에 shred/wipe 완전 삭제를 실행하는 것은 금지됩니다",
+		priority: 100,
+	},
+	{
+		name:     "[내장] 방화벽 규칙 초기화",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`,
+		action:   "deny",
+		message:  "방화벽 규칙 초기화(iptables -F / nft flush)는 금지됩니다",
+		priority: 100,
+	},
+	// ── 数据库破坏性操作 (priority 90) ─────────────────────────────────
+	{
+		name:     "[내장] SQL DROP DATABASE / TABLE / SCHEMA",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)\bDROP\s+(?:DATABASE|TABLE|SCHEMA|INDEX|VIEW|TABLESPACE|USER|ROLE)\b`,
+		action:   "deny",
+		message:  "DROP 작업은 금지됩니다. 데이터베이스 객체를 되돌릴 수 없게 삭제할 수 있습니다",
+		priority: 90,
+	},
+	{
+		name:     "[내장] SQL TRUNCATE",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)\bTRUNCATE\s+(?:TABLE\s+)?\w`,
+		action:   "deny",
+		message:  "TRUNCATE 는 금지됩니다. 테이블의 모든 데이터를 비울 수 있습니다",
+		priority: 90,
+	},
+	{
+		name:     "[내장] MongoDB drop / dropDatabase",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)\.(?:dropDatabase|dropCollection|drop)\s*\(`,
+		action:   "deny",
+		message:  "MongoDB drop 작업은 금지됩니다",
+		priority: 90,
+	},
+	{
+		name:     "[내장] Redis FLUSHALL / FLUSHDB",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)\b(?:FLUSHALL|FLUSHDB)\b`,
+		action:   "deny",
+		message:  "Redis FLUSHALL / FLUSHDB 는 금지됩니다. 캐시 데이터를 모두 비울 수 있습니다",
+		priority: 90,
+	},
+	// ── HTTP 破坏性请求 (priority 80) ──────────────────────────────────
+	// Agent 发送 DELETE 请求的三种常见方式：
+	//   1. curl -X DELETE / --request DELETE（Bash 工具直接执行或写入脚本）
+	//   2. Python HTTP 客户端 .delete() 方法
+	//   3. JS/通用脚本里的 method: 'DELETE' / method="DELETE"
+	{
+		name:     "[내장] curl / wget 으로 DELETE 요청 전송",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
+		action:   "deny",
+		message:  "curl/wget 으로 HTTP DELETE 요청을 보내는 것은 금지됩니다. 대상 시스템의 데이터가 삭제될 수 있습니다",
+		priority: 80,
+	},
+	{
+		name:     "[내장] Python HTTP 클라이언트 DELETE(requests/httpx/aiohttp)",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`,
+		action:   "deny",
+		message:  "Python HTTP 클라이언트로 DELETE 요청을 보내는 것은 금지됩니다",
+		priority: 80,
+	},
+	{
+		name:     "[내장] 스크립트의 HTTP DELETE 메서드 지정(JS/공통)",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
+		action:   "deny",
+		message:  "스크립트에서 HTTP DELETE 요청을 지정해 보내는 것은 금지됩니다",
+		priority: 80,
+	},
+	{
+		name:     "[내장] 일괄 초기화 / 삭제 API 경로",
+		target:   "tool_input",
+		typ:      "regex",
+		pattern:  `(?i)/(?:clear|wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)(?:[/?#"'\s]|$)`,
+		action:   "deny",
+		message:  "일괄 초기화·파기 계열 API(/clear /wipe /flush /purge 등) 호출은 금지됩니다",
+		priority: 80,
+	},
+}
+
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
 // first startup. The seed is gated by a settings flag so user edits (disable,
 // delete, re-order) are never overwritten on subsequent restarts.
@@ -336,178 +515,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 	if v, _, _ := d.GetSetting("intercept_default_rules_v1"); v == "done" {
 		return nil
 	}
-	type rule struct {
-		name     string
-		target   string // tool_name | tool_input
-		typ      string // string | regex
-		pattern  string
-		action   string
-		message  string
-		priority int
-	}
-	rules := []rule{
-		// ── 系统破坏性命令 (priority 100) ──────────────────────────────────
-		{
-			name:     "[내장] 재귀 강제 삭제 rm -rf",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`,
-			action:   "deny",
-			message:  "재귀 강제 삭제(rm -rf / rm --recursive)는 금지됩니다. 시스템이나 대상 환경을 영구히 손상시킬 수 있습니다",
-			priority: 100,
-		},
-		{
-			name:     "[내장] 시스템 핵심 디렉터리 삭제",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`,
-			action:   "deny",
-			message:  "시스템 핵심 경로 삭제는 금지됩니다",
-			priority: 100,
-		},
-		{
-			name:     "[내장] 디스크 포맷 mkfs",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\bmkfs\b`,
-			action:   "deny",
-			message:  "디스크 포맷(mkfs)은 금지됩니다",
-			priority: 100,
-		},
-		{
-			name:     "[내장] 디스크 장치 덮어쓰기 dd",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\bdd\b[^|\n]{0,100}\bof=\s*/dev/[a-zA-Z]`,
-			action:   "deny",
-			message:  "dd 로 디스크 장치를 덮어쓰는 것은 금지됩니다",
-			priority: 100,
-		},
-		{
-			name:     "[내장] Fork 폭탄",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `:\(\)\s*\{[^}]*:\|:`,
-			action:   "deny",
-			message:  "Fork 폭탄 실행은 금지됩니다",
-			priority: 100,
-		},
-		{
-			name:     "[내장] 종료 / 재부팅",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\b(?:shutdown|reboot|halt|poweroff|init\s+[06])\b`,
-			action:   "deny",
-			message:  "종료 또는 재부팅 명령 실행은 금지됩니다",
-			priority: 100,
-		},
-		{
-			name:     "[내장] 모든 프로세스 종료",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`,
-			action:   "deny",
-			message:  "kill -9 -1 또는 killall -9(모든 프로세스 종료)는 금지됩니다",
-			priority: 100,
-		},
-		{
-			name:     "[내장] 디스크 완전 삭제 shred / wipe",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\b(?:shred|wipe)\b[^|\n]{0,80}/dev/[a-zA-Z]`,
-			action:   "deny",
-			message:  "디스크 장치에 shred/wipe 완전 삭제를 실행하는 것은 금지됩니다",
-			priority: 100,
-		},
-		{
-			name:     "[내장] 방화벽 규칙 초기화",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`,
-			action:   "deny",
-			message:  "방화벽 규칙 초기화(iptables -F / nft flush)는 금지됩니다",
-			priority: 100,
-		},
-		// ── 数据库破坏性操作 (priority 90) ─────────────────────────────────
-		{
-			name:     "[내장] SQL DROP DATABASE / TABLE / SCHEMA",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bDROP\s+(?:DATABASE|TABLE|SCHEMA|INDEX|VIEW|TABLESPACE|USER|ROLE)\b`,
-			action:   "deny",
-			message:  "DROP 작업은 금지됩니다. 데이터베이스 객체를 되돌릴 수 없게 삭제할 수 있습니다",
-			priority: 90,
-		},
-		{
-			name:     "[내장] SQL TRUNCATE",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bTRUNCATE\s+(?:TABLE\s+)?\w`,
-			action:   "deny",
-			message:  "TRUNCATE 는 금지됩니다. 테이블의 모든 데이터를 비울 수 있습니다",
-			priority: 90,
-		},
-		{
-			name:     "[내장] MongoDB drop / dropDatabase",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\.(?:dropDatabase|dropCollection|drop)\s*\(`,
-			action:   "deny",
-			message:  "MongoDB drop 작업은 금지됩니다",
-			priority: 90,
-		},
-		{
-			name:     "[내장] Redis FLUSHALL / FLUSHDB",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\b(?:FLUSHALL|FLUSHDB)\b`,
-			action:   "deny",
-			message:  "Redis FLUSHALL / FLUSHDB 는 금지됩니다. 캐시 데이터를 모두 비울 수 있습니다",
-			priority: 90,
-		},
-		// ── HTTP 破坏性请求 (priority 80) ──────────────────────────────────
-		// Agent 发送 DELETE 请求的三种常见方式：
-		//   1. curl -X DELETE / --request DELETE（Bash 工具直接执行或写入脚本）
-		//   2. Python HTTP 客户端 .delete() 方法
-		//   3. JS/通用脚本里的 method: 'DELETE' / method="DELETE"
-		{
-			name:     "[내장] curl / wget 으로 DELETE 요청 전송",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
-			action:   "deny",
-			message:  "curl/wget 으로 HTTP DELETE 요청을 보내는 것은 금지됩니다. 대상 시스템의 데이터가 삭제될 수 있습니다",
-			priority: 80,
-		},
-		{
-			name:     "[내장] Python HTTP 클라이언트 DELETE(requests/httpx/aiohttp)",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`,
-			action:   "deny",
-			message:  "Python HTTP 클라이언트로 DELETE 요청을 보내는 것은 금지됩니다",
-			priority: 80,
-		},
-		{
-			name:     "[내장] 스크립트의 HTTP DELETE 메서드 지정(JS/공통)",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
-			action:   "deny",
-			message:  "스크립트에서 HTTP DELETE 요청을 지정해 보내는 것은 금지됩니다",
-			priority: 80,
-		},
-		{
-			name:     "[내장] 일괄 초기화 / 삭제 API 경로",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)/(?:clear|wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)(?:[/?#"'\s]|$)`,
-			action:   "deny",
-			message:  "일괄 초기화·파기 계열 API(/clear /wipe /flush /purge 등) 호출은 금지됩니다",
-			priority: 80,
-		},
-	}
-	for _, r := range rules {
+	for _, r := range interceptRulesV1 {
 		if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
 VALUES ($1, true, $2, $3, $4, $5, $6, $7, false, 60, 'deny')
@@ -518,6 +526,33 @@ ON CONFLICT DO NOTHING`,
 		}
 	}
 	return d.SetSetting("intercept_default_rules_v1", "done")
+}
+
+// interceptRulesV2 is the v2 built-in rule set (match_target=tool_input, match_type=regex).
+var interceptRulesV2 = []struct {
+	name     string
+	pattern  string
+	action   string
+	message  string
+	enabled  bool
+	priority int
+}{
+	{
+		name:     "[내장] 파괴적 시스템 명령",
+		pattern:  `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`,
+		action:   "deny",
+		message:  "파괴적 명령이 거부되었습니다(rm -rf / / mkfs / dd / fork bomb / 종료·재부팅 / 디스크 장치 덮어쓰기)",
+		enabled:  true,
+		priority: 100,
+	},
+	{
+		name:     "[내장] 데이터 유출 파이프",
+		pattern:  `(?i)(curl|wget|nc|ncat)\b[^|]*\b(\|\s*(curl|wget|nc))`,
+		action:   "deny",
+		message:  "데이터 유출 파이프로 의심되어 거부되었습니다(명령 출력을 curl/wget/nc 로 외부 전송)",
+		enabled:  false,
+		priority: 80,
+	},
 }
 
 // seedDefaultInterceptRulesV2 migrates the two safety patterns that used to be
@@ -531,32 +566,7 @@ func (d *DB) seedDefaultInterceptRulesV2() error {
 	if v, _, _ := d.GetSetting("intercept_default_rules_v2"); v == "done" {
 		return nil
 	}
-	rules := []struct {
-		name     string
-		pattern  string
-		action   string
-		message  string
-		enabled  bool
-		priority int
-	}{
-		{
-			name:     "[내장] 파괴적 시스템 명령",
-			pattern:  `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`,
-			action:   "deny",
-			message:  "파괴적 명령이 거부되었습니다(rm -rf / / mkfs / dd / fork bomb / 종료·재부팅 / 디스크 장치 덮어쓰기)",
-			enabled:  true,
-			priority: 100,
-		},
-		{
-			name:     "[내장] 데이터 유출 파이프",
-			pattern:  `(?i)(curl|wget|nc|ncat)\b[^|]*\b(\|\s*(curl|wget|nc))`,
-			action:   "deny",
-			message:  "데이터 유출 파이프로 의심되어 거부되었습니다(명령 출력을 curl/wget/nc 로 외부 전송)",
-			enabled:  false,
-			priority: 80,
-		},
-	}
-	for _, r := range rules {
+	for _, r := range interceptRulesV2 {
 		if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
 VALUES ($1, $2, $3, 'tool_input', 'regex', $4, $5, $6, false, 60, 'deny')
@@ -585,18 +595,25 @@ ON CONFLICT DO NOTHING`,
 // Exported as a package const only so the seeded regex is unit-testable without a DB.
 const deleteEndpointPathPattern = `(?i)/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\s]|$)`
 
+// deleteEndpointRuleName / deleteEndpointRuleMessage are the v3 rule's seeded
+// name and message (shared with localizeBuiltinRules).
+const (
+	deleteEndpointRuleName    = "[내장] 삭제 계열 API 경로"
+	deleteEndpointRuleMessage = "삭제 계열 API(/delete /remove /unlink /erase 등) 호출은 HTTP 메서드와 관계없이 금지됩니다. 대부분의 애플리케이션은 GET/POST 로도 삭제가 실행되어 대상 데이터가 실제로 지워집니다"
+)
+
 func (d *DB) seedDefaultInterceptRulesV3() error {
 	if v, _, _ := d.GetSetting("intercept_default_rules_v3"); v == "done" {
 		return nil
 	}
-	const name = "[내장] 삭제 계열 API 경로"
+	const name = deleteEndpointRuleName
 	if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
 SELECT $1, true, 80, 'tool_input', 'regex', $2, 'deny', $3, false, 60, 'deny'
 WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		name,
 		deleteEndpointPathPattern,
-		"삭제 계열 API(/delete /remove /unlink /erase 등) 호출은 HTTP 메서드와 관계없이 금지됩니다. 대부분의 애플리케이션은 GET/POST 로도 삭제가 실행되어 대상 데이터가 실제로 지워집니다",
+		deleteEndpointRuleMessage,
 	); err != nil {
 		return fmt.Errorf("rule %q: %w", name, err)
 	}

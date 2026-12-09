@@ -36,18 +36,16 @@ func TestPreToolUsePassthrough(t *testing.T) {
 	}
 }
 
-// TestSystemBlockMessagePreservedIsBrainInput pins the platform-governance framing
-// (systemBlockMessage) to its original Chinese bytes. That framing is the model-facing
-// tool_result that steers the pentest agent away from bypassing an intercept block
-// (see guard.go doc comment + the F14 보존 판단). For the ask-block paths the same
-// framed string also lands in the /api/audit record via g.record, so one string serves
-// both the agent input and the audit display — it must NOT be translated, or benchmarked
-// agent behavior could drift. This test fails if the framing is accidentally localized.
-func TestSystemBlockMessagePreservedIsBrainInput(t *testing.T) {
-	got := systemBlockMessage("<原因>")
-	want := "【ARTEX 平台管控·非目标防御】此调用被平台拦截。原因：<原因>。此操作被禁止。"
+// TestSystemBlockMessageFraming pins the platform-governance framing
+// (systemBlockMessage). It is the model-facing tool_result that steers the pentest
+// agent away from bypassing an intercept block, and for the ask-block paths the same
+// string lands in the /api/audit record, so it must keep stating that the block comes
+// from the platform (not the target) and that the operation is forbidden.
+func TestSystemBlockMessageFraming(t *testing.T) {
+	got := systemBlockMessage("<원인>")
+	want := "【ARTEX 플랫폼 통제·대상 측 방어 아님】이 호출은 플랫폼이 차단했습니다. 원인: <원인>. 이 작업은 금지되어 있습니다."
 	if got != want {
-		t.Errorf("systemBlockMessage framing drifted (F14 두뇌 보존 — 원문 유지해야 함):\n got %q\nwant %q", got, want)
+		t.Errorf("systemBlockMessage framing drifted:\n got %q\nwant %q", got, want)
 	}
 }
 

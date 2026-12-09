@@ -131,7 +131,7 @@ const (
 // TrafficSearchDescription is persisted into the tool catalog for new and
 // upgraded installations. Keep it in the traffic package so the runtime tool
 // and the catalog migration cannot drift apart.
-const TrafficSearchDescription = "查询记录代理已抓取的目标流量（必须指定 host；支持裸主机、主机:端口或完整 URL，可再按 URL 子串或正文关键词过滤）。指定端口时只返回该服务的流量，避免同一 IP 的不同端口串包。body_contains 会在已抓取的请求/响应头与正文中做全文搜索，支持任意子串和中文（至少 3 个字符）。仅返回极轻量索引(id/method/url/status/resp_len)，不含响应内容；结果非空后必须用 traffic_get 逐条核实请求/响应，再把确实支持当前漏洞的 ID 交给 bind_finding_traffic。默认只返回 3 条、每页最多 10 条；结果多时用 page 翻页。"
+const TrafficSearchDescription = "기록 프록시가 수집한 대상 트래픽을 조회합니다(host 필수. 호스트만, 호스트:포트, 전체 URL 모두 지원하며 URL 부분 문자열이나 본문 키워드로 추가 필터 가능). 포트를 지정하면 그 서비스의 트래픽만 반환해 같은 IP의 다른 포트 패킷이 섞이지 않습니다. body_contains는 수집된 요청/응답 헤더와 본문 전체에서 검색하며 임의의 부분 문자열과 한글을 지원합니다(최소 3자). 매우 가벼운 색인(id/method/url/status/resp_len)만 반환하고 응답 내용은 포함하지 않습니다. 결과가 있으면 traffic_get으로 요청/응답을 한 건씩 확인한 뒤, 현재 취약점을 실제로 뒷받침하는 ID만 bind_finding_traffic에 넘기세요. 기본 3건, 페이지당 최대 10건을 반환하며 결과가 많으면 page로 넘기세요."
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
@@ -2009,11 +2009,11 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"host":          map[string]any{"type": "string", "description": "按主机过滤（必填；如 '107.172.96.177'、'107.172.96.177:8082' 或 'http://107.172.96.177:8082/path'）"},
-				"contains":      map[string]any{"type": "string", "description": "URL 子串过滤（可选，如 'api' / 'login'）"},
-				"body_contains": map[string]any{"type": "string", "description": "正文全文搜索（可选，至少 3 个字符），匹配请求/响应的头与正文，如 'password' / 'root:x:0' / '内网测试'"},
-				"limit":         map[string]any{"type": "integer", "description": "每页条数，默认 3，最大 10"},
-				"page":          map[string]any{"type": "integer", "description": "页码，从 0 开始，默认 0（按 ts 倒序分页）"},
+				"host":          map[string]any{"type": "string", "description": "호스트로 필터(필수. 예: '107.172.96.177', '107.172.96.177:8082', 'http://107.172.96.177:8082/path')"},
+				"contains":      map[string]any{"type": "string", "description": "URL 부분 문자열 필터(선택, 예: 'api' / 'login')"},
+				"body_contains": map[string]any{"type": "string", "description": "본문 전체 검색(선택, 최소 3자). 요청/응답의 헤더와 본문에서 찾습니다. 예: 'password' / 'root:x:0' / '내부망 테스트'"},
+				"limit":         map[string]any{"type": "integer", "description": "페이지당 건수, 기본 3, 최대 10"},
+				"page":          map[string]any{"type": "integer", "description": "페이지 번호, 0부터 시작, 기본 0(ts 역순으로 페이지 분할)"},
 			},
 			"required": []any{"host"},
 		},
@@ -2056,10 +2056,10 @@ func (t *Traffic) Tools() []actool.CoreTool {
 
 	get := actool.Build(actool.Spec{
 		Name:        "traffic_get",
-		Description: "按 id 取一条已抓流量的请求/响应原文（过大会截断）。配合 traffic_search 用，避免重复 curl。",
+		Description: "id로 수집된 트래픽 한 건의 요청/응답 원문을 가져옵니다(너무 크면 잘림). traffic_search와 함께 써서 같은 요청을 반복해서 curl하지 마세요.",
 		Schema: map[string]any{
 			"type":       "object",
-			"properties": map[string]any{"id": map[string]any{"type": "string", "description": "traffic_search 返回的 id"}},
+			"properties": map[string]any{"id": map[string]any{"type": "string", "description": "traffic_search가 반환한 id"}},
 			"required":   []any{"id"},
 		},
 		ReadOnly:    ro,
@@ -2077,13 +2077,13 @@ func (t *Traffic) Tools() []actool.CoreTool {
 
 	blob := actool.Build(actool.Spec{
 		Name:        "traffic_blob",
-		Description: "分段读取超大请求/响应体的原文。traffic_get 里显示为 '…[truncated] @blob sha256:<hash>' 的部分即存放于此，把该 hash 传进来即可取完整内容。单次最多返回 8KB，用 offset 继续往后读（返回结果会给出总长度）。适合翻阅备份文件、源码泄露、大 JSON 导出等超过内联阈值的响应。",
+		Description: "아주 큰 요청/응답 본문의 원문을 나눠 읽습니다. traffic_get에서 '…[truncated] @blob sha256:<hash>'로 표시된 부분이 여기에 저장되어 있으니 그 hash를 넘기면 전체 내용을 가져옵니다. 한 번에 최대 8KB를 반환하며 offset으로 이어서 읽습니다(결과에 전체 길이가 나옴). 백업 파일, 소스 노출, 큰 JSON 내보내기처럼 인라인 한도를 넘는 응답을 살펴볼 때 적합합니다.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"hash":   map[string]any{"type": "string", "description": "traffic_get 中 @blob sha256: 后面的 64 位十六进制值"},
-				"offset": map[string]any{"type": "integer", "description": "起始字节偏移，默认 0"},
-				"length": map[string]any{"type": "integer", "description": "本次读取字节数，默认且最大 8192"},
+				"hash":   map[string]any{"type": "string", "description": "traffic_get의 @blob sha256: 뒤에 있는 64자리 16진수 값"},
+				"offset": map[string]any{"type": "integer", "description": "시작 바이트 오프셋, 기본 0"},
+				"length": map[string]any{"type": "integer", "description": "이번에 읽을 바이트 수, 기본값이자 최댓값 8192"},
 			},
 			"required": []any{"hash"},
 		},

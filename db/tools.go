@@ -35,10 +35,23 @@ func (d *DB) SeedTool(key, desc string, schema, agents json.RawMessage) error {
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
-	_, err := d.Exec(`
+	if ContainsHan(desc) || ContainsHan(string(schema)) {
+		_, err := d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
 ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
+		return err
+	}
+	// 한국어화: 한국어화 이전에 중국어 기본값으로 시드된 내장 도구의 설명·스키마를 새 기본값으로
+	// 바꾼다(에이전트 연결·사용 여부는 유지). 설명과 스키마를 각각 판단하므로 중국어가 없는 쪽
+	// (사용자 편집 포함)은 그대로 둔다.
+	_, err := d.Exec(`
+INSERT INTO tools(key, system, description, schema, agents, enabled)
+VALUES ($1, true, $2, $3, $4, true)
+ON CONFLICT (key) DO UPDATE SET
+  description = CASE WHEN tools.description ~ $5 THEN EXCLUDED.description ELSE tools.description END,
+  schema      = CASE WHEN tools.schema::text ~ $5 THEN EXCLUDED.schema ELSE tools.schema END
+WHERE tools.system AND (tools.description ~ $5 OR tools.schema::text ~ $5)`, key, desc, schema, agents, HanSQLPattern)
 	return err
 }
 
