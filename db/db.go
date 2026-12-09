@@ -264,6 +264,12 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
+	if err := d.seedSecurityCLITools(); err != nil {
+		return fmt.Errorf("seed security cli tools: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -315,6 +321,11 @@ var builtinSkillVisibility = map[string][]string{
 	"api-recon":         {"auto", "pentest", "worker"},
 	"api-assessment":    {"auto", "pentest", "planner", "worker"},
 	"source-assessment": {"auto", "pentest", "planner", "worker"},
+	"authz-idor-check":  {"auto", "pentest", "worker"},
+	"kisa-web-check":    {"auto", "pentest", "worker"},
+	"owasp-api-top10":   {"auto", "pentest", "worker"},
+	"jwt-session-check": {"auto", "pentest", "worker"},
+	"upload-ssrf-check": {"auto", "pentest", "worker"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -345,6 +356,7 @@ type interceptRuleV1Seed struct {
 	message  string
 	priority int
 }
+
 var interceptRulesV1 = []interceptRuleV1Seed{
 	// ── 系统破坏性命令 (priority 100) ──────────────────────────────────
 	{

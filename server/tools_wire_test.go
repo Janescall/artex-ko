@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -56,13 +57,15 @@ func TestWireTools(t *testing.T) {
 	if _, ok := worker["record_fact"]; !ok {
 		t.Error("worker lost record_fact")
 	}
-	// SDK generic tools aren't seeded → ToolResolve passes them through unchanged
-	// (same object, original description — not decorated). No startup prune touches
-	// non-catalog rows, so future user-defined custom tools survive too.
+	// SDK generic tools aren't seeded → ToolResolve passes them through with the
+	// original description. The only addition is the shell-hint list of installed
+	// CLI tools (seeded kind="shell" rows bound to worker, e.g. nuclei).
 	if bash, ok := worker["Bash"]; !ok {
 		t.Error("worker lost Bash (should pass through)")
-	} else if bash.Description() != actool.NewBash().Description() {
-		t.Error("Bash should pass through undecorated, but description changed")
+	} else if !strings.HasPrefix(bash.Description(), actool.NewBash().Description()) {
+		t.Error("Bash should keep its original description, but it changed")
+	} else if !strings.Contains(bash.Description(), "- nuclei:") {
+		t.Error("Bash description should list the installed nuclei shell hint")
 	}
 	// planner is not bound to record_fact → resolving a base that contains it drops it.
 	planner := names(agent.ToolResolve(ctx, "planner", base))
